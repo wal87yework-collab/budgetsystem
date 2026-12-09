@@ -1,5 +1,6 @@
-import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
+import { doc, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import { fetchCollection, upsertCachedRow } from './firestoreCache';
 
 export type SalesAppStatus = 'active' | 'hidden' | 'disabled';
 
@@ -41,19 +42,29 @@ export function toAppKey(input: string): string {
 }
 
 // Ensures default apps exist in Firestore without overriding existing customizations
-export async function ensureDefaultSalesApps(): Promise<void> {
+export async function ensureDefaultSalesApps(force = false): Promise<void> {
+  if (!force && sessionStorage.getItem('sales_apps_seed_checked') === '1') return;
+  sessionStorage.setItem('sales_apps_seed_checked', '1');
   try {
-    const snapshot = await getDocs(collection(db, 'sales_apps'));
-    const existingKeys = new Set(snapshot.docs.map(d => d.data().key || d.id));
+    const existing = await fetchCollection<SalesApp>('sales_apps', [], 'all', force);
+    const existingKeys = new Set(existing.map(d => d.key || d.id));
 
     const promises = DEFAULT_SALES_APPS.map(async (defApp) => {
       if (!existingKeys.has(defApp.key)) {
+        const now = new Date().toISOString();
+        const payload: SalesApp = {
+          id: defApp.key,
+          ...defApp,
+          createdAt: now,
+          updatedAt: now
+        };
         const docRef = doc(db, 'sales_apps', defApp.key);
         await setDoc(docRef, {
           ...defApp,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
+          createdAt: now,
+          updatedAt: now
         }, { merge: true });
+        upsertCachedRow('sales_apps', payload, subkey => subkey === 'all');
       }
     });
 

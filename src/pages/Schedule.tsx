@@ -1,9 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, onSnapshot, doc, getDoc, setDoc, getDocs } from 'firebase/firestore';
+import { where, doc, writeBatch } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, upsertCachedRows } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { CalendarDays, Save, Download, FileSpreadsheet, CheckCircle2, X } from 'lucide-react';
 import { exportToPDF, exportToExcel } from '../lib/exportUtils';
+
+const matchesScheduleSubkey = (subkey: string, row: any) => {
+  const expectedPeriod = `${row.year}-${row.month}`;
+  return subkey === `all:${expectedPeriod}` || subkey === `store:${row.storeId}:${expectedPeriod}`;
+};
 
 export default function Schedule() {
   const { user } = useAuth();
@@ -20,6 +26,7 @@ export default function Schedule() {
   const [prevSchedules, setPrevSchedules] = useState<Record<string, Record<string, { status: string, hours?: string }>>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [toastMessage, setToastMessage] = useState<{title: string, type: 'success' | 'error'} | null>(null);
   
   const showToast = (title: string, type: 'success' | 'error' = 'success') => {
@@ -30,38 +37,28 @@ export default function Schedule() {
   const dirtyStaffRef = React.useRef<Set<string>>(new Set());
   const saveTimeoutRef = React.useRef<NodeJS.Timeout | null>(null);
 
+  const effectiveStore = user?.role === 'store' ? user.username : filterStore;
+
   useEffect(() => {
     // Fetch Stores
-    const qStores = user?.role === 'store' 
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-      
-    const unsubStores = onSnapshot(qStores, (snapshot) => {
-      const storesData = snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
+    let active = true;
+    const storeConstraints = user?.role === 'store' ? [where('name', '==', user.username)] : [];
+    fetchCollection('stores', storeConstraints, user?.role === 'store' ? `name:${user.username}` : 'all').then(storesData => {
+      if (!active) return;
       setStores(storesData);
-      if (user?.role === 'store' && storesData.length > 0) {
-        setFilterStore(storesData[0].name);
-      }
     });
-
-    return () => unsubStores();
-  }, [user]);
+    return () => { active = false; };
+  }, [user, refreshKey]);
 
   useEffect(() => {
-    // Fetch Staff based on filterStore
-    let qStaff: any = collection(db, 'staff');
-    if (user?.role === 'store') {
-      qStaff = query(collection(db, 'staff'), where('storeId', '==', user.username));
-    } else if (filterStore !== 'All') {
-      qStaff = query(collection(db, 'staff'), where('storeId', '==', filterStore));
-    }
-
-    const unsubStaff = onSnapshot(qStaff, (snapshot) => {
-      setStaffList(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    // Fetch Staff based on effectiveStore
+    const constraints = effectiveStore !== 'All' ? [where('storeId', '==', effectiveStore)] : [];
+    let active = true;
+    fetchCollection('staff', constraints, effectiveStore === 'All' ? 'all' : `store:${effectiveStore}`).then(rows => {
+      if (active) setStaffList(rows);
     });
-
-    return () => unsubStaff();
-  }, [user, filterStore]);
+    return () => { active = false; };
+  }, [effectiveStore, refreshKey]);
 
   useEffect(() => {
     // Fetch Schedules for the selected month/year and previous month
@@ -80,23 +77,40 @@ export default function Schedule() {
       const prevYearStr = prevYearNum.toString();
 
       try {
-        const currentQuery = query(collection(db, 'schedules'), where('month', '==', month), where('year', '==', year));
-        const prevQuery = query(collection(db, 'schedules'), where('month', '==', prevMonthStr), where('year', '==', prevYearStr));
-
-        const [currentSnap, prevSnap] = await Promise.all([
-          getDocs(currentQuery),
-          getDocs(prevQuery)
+        const scope = effectiveStore !== 'All' ? [where('storeId', '==', effectiveStore)] : [];
+        const scopeKey = effectiveStore === 'All' ? 'all' : `store:${effectiveStore}`;
+        const [currentRows, prevRows] = await Promise.all([
+          fetchCollection(
+            'schedules',
+            [where('month', '==', month), where('year', '==', year), ...scope],
+            `${scopeKey}:${year}-${month}`,
+            false,
+            {
+              limitCount: 1000,
+              fallbackConstraints: [where('month', '==', month)],
+              clientFilter: (row: any) => row.year === year && (effectiveStore === 'All' || row.storeId === effectiveStore),
+            }
+          ),
+          fetchCollection(
+            'schedules',
+            [where('month', '==', prevMonthStr), where('year', '==', prevYearStr), ...scope],
+            `${scopeKey}:${prevYearStr}-${prevMonthStr}`,
+            false,
+            {
+              limitCount: 1000,
+              fallbackConstraints: [where('month', '==', prevMonthStr)],
+              clientFilter: (row: any) => row.year === prevYearStr && (effectiveStore === 'All' || row.storeId === effectiveStore),
+            }
+          )
         ]);
 
-        currentSnap.docs.forEach(doc => {
-          const data = doc.data();
+        currentRows.forEach(data => {
           if (data.staffId) {
             newSchedules[data.staffId] = data.days || {};
           }
         });
 
-        prevSnap.docs.forEach(doc => {
-          const data = doc.data();
+        prevRows.forEach(data => {
           if (data.staffId) {
             newPrevSchedules[data.staffId] = data.days || {};
           }
@@ -117,29 +131,46 @@ export default function Schedule() {
       setPrevSchedules({});
       setLoading(false);
     }
-  }, [staffList, month, year]);
+  }, [staffList, month, year, effectiveStore, refreshKey]);
 
   const [dirty, setDirty] = useState(false);
 
   const saveStaffSchedules = async (staffIdsToSave: string[], showSuccessAlert = false) => {
-    if (staffIdsToSave.length === 0 && !showSuccessAlert) return;
+    if (staffIdsToSave.length === 0) {
+      if (showSuccessAlert) showToast('All changes are already saved!', 'success');
+      return;
+    }
     
     setSaving(true);
     try {
-      for (const staffId of staffIdsToSave) {
-        const staff = staffList.find(s => s.id === staffId);
-        if (!staff) continue;
-        const docId = `schedule_${staffId}_${year}_${month}`;
-        const staffSchedule = schedules[staffId] || {};
-        await setDoc(doc(db, 'schedules', docId), {
-          staffId: staff.id,
-          storeId: staff.storeId,
-          month,
-          year,
-          days: staffSchedule,
-          updatedAt: new Date().toISOString()
-        });
+      const savedRows: any[] = [];
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < staffIdsToSave.length; i += CHUNK_SIZE) {
+        const chunk = staffIdsToSave.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        let ops = 0;
+        for (const staffId of chunk) {
+          const staff = staffList.find(s => s.id === staffId);
+          if (!staff) continue;
+          const docId = `schedule_${staffId}_${year}_${month}`;
+          const staffSchedule = schedules[staffId] || {};
+          const payload = {
+            staffId: staff.id,
+            storeId: staff.storeId,
+            month,
+            year,
+            days: staffSchedule,
+            updatedAt: new Date().toISOString()
+          };
+          batch.set(doc(db, 'schedules', docId), payload);
+          savedRows.push({ id: docId, ...payload });
+          ops += 1;
+        }
+        if (ops > 0) {
+          await batch.commit();
+        }
       }
+      upsertCachedRows('schedules', savedRows, matchesScheduleSubkey);
       if (showSuccessAlert) {
         showToast('Schedule saved successfully!', 'success');
       }
@@ -190,10 +221,10 @@ export default function Schedule() {
 
   const handleSave = async () => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    const allStaffIds = staffList.map(s => s.id);
+    const dirtyIds = Array.from(dirtyStaffRef.current) as string[];
     dirtyStaffRef.current.clear();
     setDirty(false);
-    await saveStaffSchedules(allStaffIds, true);
+    await saveStaffSchedules(dirtyIds, true);
   };
 
   const daysInMonth = new Date(parseInt(year), parseInt(month), 0).getDate();
@@ -353,6 +384,7 @@ export default function Schedule() {
           <h1 className="text-2xl font-bold text-slate-900 font-display">Staff Schedule</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <button onClick={() => { invalidateCollectionCache('staff'); invalidateCollectionCache('stores'); invalidateCollectionCache('schedules'); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary">Refresh</button>
           {user?.role === 'admin' && (
             <select 
               className="input-field py-1.5 w-auto"

@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   collection, 
-  onSnapshot, 
   addDoc, 
   updateDoc, 
   deleteDoc, 
@@ -9,8 +8,10 @@ import {
   getDocs,
   writeBatch,
   query,
-  where
+  where,
+  limit
 } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, removeCachedRow, removeCachedRows, upsertCachedRow, upsertCachedRows } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete } from '../lib/alerts';
@@ -99,6 +100,7 @@ export default function Inventory() {
   const [stores, setStores] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [searchTerm, setSearchTerm] = useState('');
   
   // Custom Accessibility Option to enhance visibility for visually impaired users ("see by any person")
@@ -196,26 +198,16 @@ export default function Inventory() {
 
   const [syncStatus, setSyncStatus] = useState<'synced' | 'saving' | 'error'>('synced');
 
-  // Real-time listener for stores from Stores Management
   useEffect(() => {
-    const storesCol = collection(db, 'stores');
-    const unsub = onSnapshot(storesCol, (snapshot) => {
-      setStores(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    }, (error) => {
-      console.error("Error loading stores in budget tracker: ", error);
-    });
-    return () => unsub();
-  }, []);
+    fetchCollection('stores').then(setStores).catch(error => console.error('Error loading stores:', error));
+  }, [refreshKey]);
 
-  // Real-time listener for budgets (dependencies on selectedMonth)
   useEffect(() => {
     setLoading(true);
-    const budgetsCol = collection(db, 'budgets');
-    
-    const unsubscribe = onSnapshot(budgetsCol, async (snapshot) => {
+    let active = true;
+    fetchCollection('budgets', [where('month', '==', selectedMonth)], selectedMonth).then((rows: any[]) => {
       // Map all items safely with backwards compatibility
-      const allItems = snapshot.docs.map(doc => {
-        const data = doc.data();
+      const monthItems = rows.map((data: any) => {
         
         // Backwards compatibility for existing documents:
         const pepsiPurchase = data.pepsiPurchase !== undefined ? Number(data.pepsiPurchase) : Number(data.currentPurchase || 0);
@@ -227,7 +219,7 @@ export default function Inventory() {
         const transmedLeft = data.transmedLeft !== undefined ? Number(data.transmedLeft) : (transmedBudget - transmedPurchase);
 
         return {
-          id: doc.id,
+          id: data.id,
           ...data,
           storeNumber: data.storeNumber || '',
           locationName: data.locationName || '',
@@ -243,26 +235,24 @@ export default function Inventory() {
         };
       }) as BudgetItem[];
 
-      // Filter to items for the currently selected month
-      const monthItems = allItems.filter(item => (item.month || '2026-06') === selectedMonth);
-
       // Sort securely by section, then sequence
       monthItems.sort((a, b) => {
         if (a.section !== b.section) return a.section - b.section;
         return (a.sequence || 0) - (b.sequence || 0);
       });
       
+      if (!active) return;
       setBudgets(monthItems);
       setSyncStatus('synced');
       setLoading(false);
-    }, (error) => {
+    }).catch((error) => {
       console.error("Firestore Loading error: ", error);
+      if (!active) return;
       setSyncStatus('error');
       setLoading(false);
     });
-
-    return () => unsubscribe();
-  }, [selectedMonth]);
+    return () => { active = false; };
+  }, [selectedMonth, refreshKey]);
 
   // Update specific metadata values in Firestore
   const updateCellValue = async (id: string, field: keyof BudgetItem, rawVal: any) => {
@@ -273,6 +263,10 @@ export default function Inventory() {
         [field]: rawVal,
         updatedAt: new Date().toISOString()
       });
+      const existing = budgets.find(item => item.id === id);
+      const updatedRow = existing ? { ...existing, [field]: rawVal } : { id, [field]: rawVal, month: selectedMonth };
+      setBudgets(current => current.map(item => item.id === id ? { ...item, [field]: rawVal } : item));
+      upsertCachedRow('budgets', updatedRow, (subkey, row) => subkey === (row.month || selectedMonth));
       setSyncStatus('synced');
     } catch (err) {
       console.error("Firestore cell update error: ", err);
@@ -306,6 +300,10 @@ export default function Inventory() {
       }
 
       await updateDoc(docRef, updates);
+      const existing = budgets.find(item => item.id === id);
+      const updatedRow = existing ? { ...existing, ...updates } : { id, ...updates, month: selectedMonth };
+      setBudgets(current => current.map(item => item.id === id ? { ...item, ...updates } : item));
+      upsertCachedRow('budgets', updatedRow, (subkey, row) => subkey === (row.month || selectedMonth));
       setSyncStatus('synced');
     } catch (err) {
       console.error("Firestore update brand error: ", err);
@@ -356,11 +354,14 @@ export default function Inventory() {
         month: selectedMonth
       };
 
-      await addDoc(collection(db, 'budgets'), {
+      const created = await addDoc(collection(db, 'budgets'), {
         ...docPayload,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       });
+      const newRow = { id: created.id, ...docPayload };
+      setBudgets(current => [...current, newRow]);
+      upsertCachedRow('budgets', newRow, (subkey, row) => subkey === (row.month || selectedMonth));
 
       setNewStore({
         storeNumber: '',
@@ -391,6 +392,8 @@ export default function Inventory() {
     setSyncStatus('saving');
     try {
       await deleteDoc(doc(db, 'budgets', id));
+      setBudgets(current => current.filter(item => item.id !== id));
+      removeCachedRow('budgets', id);
       setSyncStatus('synced');
     } catch (err) {
       console.error("Error deleting row: ", err);
@@ -408,7 +411,7 @@ export default function Inventory() {
     try {
       // 1. Delete current month items
       const budgetsCol = collection(db, 'budgets');
-      const q = query(budgetsCol, where('month', '==', selectedMonth));
+      const q = query(budgetsCol, where('month', '==', selectedMonth), limit(500));
       const snapshot = await getDocs(q);
       const batch = writeBatch(db);
       snapshot.docs.forEach((doc) => {
@@ -416,6 +419,7 @@ export default function Inventory() {
       });
       
       // 2. Add defaults for this month
+      const resetRows: BudgetItem[] = [];
       DEFAULT_BUDGETS.forEach((item) => {
         const newDocRef = doc(collection(db, 'budgets'));
         batch.set(newDocRef, {
@@ -424,9 +428,13 @@ export default function Inventory() {
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         });
+        resetRows.push({ ...item, id: newDocRef.id, month: selectedMonth });
       });
       
       await batch.commit();
+      setBudgets(resetRows);
+      removeCachedRows('budgets', (_item, subkey) => subkey === selectedMonth);
+      upsertCachedRows('budgets', resetRows, (subkey, row) => subkey === (row.month || selectedMonth));
       
       Swal.fire({
         title: 'Reset Completed',
@@ -454,13 +462,15 @@ export default function Inventory() {
     setSyncStatus('saving');
     try {
       const budgetsCol = collection(db, 'budgets');
-      const q = query(budgetsCol, where('month', '==', selectedMonth));
+      const q = query(budgetsCol, where('month', '==', selectedMonth), limit(500));
       const snapshot = await getDocs(q);
       const batch = writeBatch(db);
       snapshot.docs.forEach((doc) => {
         batch.delete(doc.ref);
       });
       await batch.commit();
+      setBudgets([]);
+      removeCachedRows('budgets', (_item, subkey) => subkey === selectedMonth);
       
       Swal.fire({
         title: 'Month Cleared',
@@ -577,6 +587,7 @@ export default function Inventory() {
                 Active Pepsi & Transmed Multi-Brand Terminal
               </span>
             </div>
+            <button onClick={() => { invalidateCollectionCache('budgets'); invalidateCollectionCache('stores'); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary">Refresh</button>
           </div>
           <p className="text-slate-500 max-w-2xl text-xs sm:text-sm font-medium">
             Real-time interactive matrix for Pepsi & Transmed budgets with 15% VAT. Click directly inside any numeric cell to update information. Colors separate each brand for outstanding clarity.

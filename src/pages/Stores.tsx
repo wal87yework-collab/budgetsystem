@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc, where } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, removeCachedRow, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete, confirmUpdate } from '../lib/alerts';
@@ -7,11 +8,16 @@ import { Store, PlusCircle, Edit, Trash2, X, Download, FileSpreadsheet } from 'l
 import { differenceInDays, parseISO } from 'date-fns';
 import { exportToPDF, exportToExcel } from '../lib/exportUtils';
 
+const matchesStoreSubkey = (subkey: string, row: any) => {
+  return subkey === 'all' || subkey === `name:${row.name}`;
+};
+
 export default function Stores() {
   const { user } = useAuth();
   const [stores, setStores] = useState<any[]>([]);
   const [companies, setCompanies] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -23,25 +29,18 @@ export default function Stores() {
   const [formData, setFormData] = useState(initialFormState);
 
   useEffect(() => {
-    const qStores = user?.role === 'store' 
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-      
-    const unsubStores = onSnapshot(qStores, (snapshot) => {
-      const storesData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    let active = true;
+    const storeConstraints = user?.role === 'store' ? [where('name', '==', user.username)] : [];
+    fetchCollection('stores', storeConstraints, user?.role === 'store' ? `name:${user.username}` : 'all').then(storesData => {
+      if (!active) return;
       setStores(storesData);
       setLoading(false);
     });
 
-    const unsubCompanies = onSnapshot(collection(db, 'companies'), (snapshot) => {
-      setCompanies(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    });
+    fetchCollection('companies').then(setCompanies);
 
-    return () => {
-      unsubStores();
-      unsubCompanies();
-    };
-  }, [user]);
+    return () => { active = false; };
+  }, [user, refreshKey]);
 
   const calculateRem = (dateStr: string) => {
     if (!dateStr) return 'N/A';
@@ -79,11 +78,19 @@ export default function Stores() {
     };
 
     try {
+      let savedRecord: any;
       if (editingId) {
         await updateDoc(doc(db, 'stores', editingId), storeData);
+        const existing = stores.find(item => item.id === editingId);
+        savedRecord = { ...existing, ...storeData, id: editingId };
+        setStores(current => current.map(item => item.id === editingId ? savedRecord : item));
       } else {
-        await addDoc(collection(db, 'stores'), { ...storeData, createdAt: new Date().toISOString() });
+        const createdAt = new Date().toISOString();
+        const created = await addDoc(collection(db, 'stores'), { ...storeData, createdAt });
+        savedRecord = { id: created.id, ...storeData, createdAt };
+        setStores(current => [...current, savedRecord]);
       }
+      upsertCachedRow('stores', savedRecord, matchesStoreSubkey);
       setIsModalOpen(false);
       setFormData(initialFormState);
       setEditingId(null);
@@ -110,6 +117,8 @@ export default function Stores() {
     if (await confirmDelete()) {
       try {
         await deleteDoc(doc(db, 'stores', id));
+        setStores(current => current.filter(store => store.id !== id));
+        removeCachedRow('stores', id);
       } catch (error) {
         console.error("Error deleting store:", error);
       }
@@ -158,6 +167,7 @@ export default function Stores() {
           <h1 className="text-2xl font-bold text-slate-900 font-display">Stores Management</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+          <button onClick={() => { invalidateCollectionCache('stores'); invalidateCollectionCache('companies'); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary py-1.5 px-3">Refresh</button>
           <div className="relative flex-grow sm:flex-grow-0 sm:min-w-[200px]">
              <input
                 type="text"

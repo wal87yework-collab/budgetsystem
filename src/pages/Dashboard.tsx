@@ -4,14 +4,14 @@ import {
   Receipt, Wallet, CalendarRange, BarChart3, Activity, Target, AlertTriangle
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { collection, onSnapshot, query, where, getDocs } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { where } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache } from '../lib/firestoreCache';
 import { 
   LineChart, Line, AreaChart, Area, XAxis, YAxis, CartesianGrid, 
   Tooltip, ResponsiveContainer, BarChart, Bar, Legend, ComposedChart
 } from 'recharts';
 import { 
-  format, parseISO, subDays, startOfMonth, endOfMonth, 
+  format, parseISO, subDays, startOfMonth, endOfMonth,
   subMonths, startOfYear, endOfYear, eachDayOfInterval, eachMonthOfInterval, isSameMonth
 } from 'date-fns';
 
@@ -28,13 +28,14 @@ export default function Dashboard() {
   const [storesData, setStoresData] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   const { startDate, endDate } = useMemo(() => {
     const today = new Date();
     if (timeFrame === 'this_month') {
       return { 
         startDate: format(startOfMonth(today), 'yyyy-MM-dd'), 
-        endDate: format(endOfMonth(today), 'yyyy-MM-dd') 
+        endDate: format(today, 'yyyy-MM-dd')
       };
     } else if (timeFrame === 'last_month') {
       const lastMonth = subMonths(today, 1);
@@ -53,94 +54,47 @@ export default function Dashboard() {
   useEffect(() => {
     setLoading(true);
     setDbError(null);
-    let unsubSales = () => {};
-    let unsubExpenses = () => {};
-    let unsubStaff = () => {};
-    let unsubStores = () => {};
+    let active = true;
+    const isStoreUser = user?.role === 'store';
+    const storeConstraint = isStoreUser ? [where('storeId', '==', user.username)] : [];
+    const namedStoreConstraint = isStoreUser ? [where('name', '==', user.username)] : [];
+    const scopedKey = isStoreUser ? user.username : 'all';
+    const salesConstraints = [...storeConstraint, where('date', '>=', startDate), where('date', '<=', endDate)];
+    const expenseConstraints = [...storeConstraint, where('date', '>=', startDate), where('date', '<=', endDate)];
+    const isThisYear = timeFrame === 'this_year';
+    const salesCacheKey = isThisYear ? `${scopedKey}:${startDate.slice(0, 4)}` : `${scopedKey}:${startDate}:${endDate}`;
+    const rangeLimit = isThisYear ? 5000 : 1500;
+    const storeDateFallback = isStoreUser
+      ? {
+          fallbackConstraints: [where('storeId', '==', user.username)],
+          clientFilter: (row: any) => row.date >= startDate && row.date <= endDate,
+        }
+      : {};
 
-    // Fetch Sales
-    let qSales: any = collection(db, 'sales');
-    if (user?.role === 'store') {
-      qSales = query(collection(db, 'sales'), where('storeId', '==', user.username), where('date', '>=', startDate), where('date', '<=', endDate));
-    } else {
-      qSales = query(collection(db, 'sales'), where('date', '>=', startDate), where('date', '<=', endDate));
-    }
-
-    unsubSales = onSnapshot(
-      qSales, 
-      (snapshot: any) => {
-        const salesData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
-        setSales(salesData);
-      },
-      (error) => {
-        console.error("Sales snapshot error:", error);
-        setDbError(`Sales data error: ${error.message || error}`);
-      }
-    );
-
-    // Fetch Expenses
-    let qExpenses: any = collection(db, 'expenses');
-    if (user?.role === 'store') {
-      qExpenses = query(collection(db, 'expenses'), where('storeId', '==', user.username), where('date', '>=', startDate), where('date', '<=', endDate));
-    } else {
-      qExpenses = query(collection(db, 'expenses'), where('date', '>=', startDate), where('date', '<=', endDate));
-    }
-
-    unsubExpenses = onSnapshot(
-      qExpenses, 
-      (snapshot: any) => {
-        const expensesData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
-        setExpenses(expensesData);
-      },
-      (error) => {
-        console.error("Expenses snapshot error:", error);
-        setDbError(`Expenses data error: ${error.message || error}`);
-      }
-    );
-
-    // Fetch Staff Check
-    const qStaff: any = user?.role === 'store'
-      ? query(collection(db, 'staff'), where('storeId', '==', user.username))
-      : collection(db, 'staff');
-    
-    unsubStaff = onSnapshot(
-      qStaff, 
-      (snapshot: any) => {
-        setStaffCount(snapshot.docs.length);
-      },
-      (error) => {
-        console.error("Staff snapshot error:", error);
-        setDbError(`Staff data error: ${error.message || error}`);
-      }
-    );
-
-    // Fetch Stores Check
-    const qStores: any = user?.role === 'store'
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-      
-    unsubStores = onSnapshot(
-      qStores, 
-      (snapshot: any) => {
-        const sData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
-        setStoresData(sData);
-        setStoreCount(sData.length);
-        setLoading(false);
-      },
-      (error) => {
-        console.error("Stores snapshot error:", error);
-        setDbError(`Stores data error: ${error.message || error}`);
-        setLoading(false);
-      }
-    );
-
-    return () => {
-      unsubSales();
-      unsubExpenses();
-      unsubStaff();
-      unsubStores();
-    };
-  }, [user, startDate, endDate]);
+    Promise.all([
+      fetchCollection('sales', salesConstraints, salesCacheKey, false, { limitCount: rangeLimit, ...storeDateFallback }),
+      fetchCollection('expenses', expenseConstraints, `${scopedKey}:${startDate}:${endDate}`, false, { limitCount: rangeLimit, ...storeDateFallback }),
+      fetchCollection('staff', storeConstraint, isStoreUser ? `store:${scopedKey}` : 'all'),
+      fetchCollection('stores', namedStoreConstraint, isStoreUser ? `name:${scopedKey}` : 'all')
+    ]).then(([salesRows, expenseRows, staffRows, storeRows]) => {
+      if (!active) return;
+      setSales(salesRows);
+      setExpenses(expenseRows);
+      setStaffCount(staffRows.length);
+      setStoresData(storeRows);
+      setStoreCount(storeRows.length);
+      setLoading(false);
+    }).catch(error => {
+      if (!active) return;
+      console.error('Dashboard data query failed:', error);
+      const message = String(error?.message || error);
+      setDbError(message.toLowerCase().includes('quota')
+        ? 'Firestore daily free read quota is exhausted. Cached data may remain available until the quota resets.'
+        : `Dashboard data error: ${message}`);
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, [user, startDate, endDate, refreshKey]);
 
   const totalSales = sales.reduce((sum, sale) => sum + (sale.netSales || 0), 0);
   const totalTax = sales.reduce((sum, sale) => sum + ((sale.totalAfterTax || 0) - (sale.netSales || 0)), 0);
@@ -212,9 +166,7 @@ export default function Dashboard() {
           <div>
             <h3 className="font-bold text-amber-800 text-sm">Database Sync Status</h3>
             <p className="text-xs text-amber-700 mt-1 font-mono break-all">{dbError}</p>
-            <p className="text-[10px] text-slate-500 mt-1.5">
-              Potential steps: (1) Ensure Email/Password provider is enabled in Firebase Console Auth providers. (2) Ensure you have initialized your Firestore Database in the default region or the matching region. (3) Verify Firestore Rules allow reading.
-            </p>
+            <p className="text-[10px] text-slate-500 mt-1.5">Try again after the daily quota resets, or ask the Firebase project owner to review the project’s usage and quota plan.</p>
           </div>
         </div>
       )}
@@ -224,6 +176,8 @@ export default function Dashboard() {
           <h1 className="text-2xl font-bold text-slate-900 font-display">Welcome back, {user?.username}!</h1>
           <p className="mt-1 text-sm text-slate-500">Here is your business overview and insights.</p>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+        <button onClick={() => { ['sales', 'expenses', 'staff', 'stores'].forEach(invalidateCollectionCache); setRefreshKey(value => value + 1); setLoading(true); }} className="px-3 py-2 text-sm font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50">Refresh</button>
         <div className="flex items-center gap-2 bg-white p-1 rounded-lg border border-slate-200 shadow-sm">
           <button 
             onClick={() => setTimeFrame('this_month')} 
@@ -243,6 +197,7 @@ export default function Dashboard() {
           >
             This Year
           </button>
+        </div>
         </div>
       </div>
 

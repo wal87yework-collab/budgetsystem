@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, removeCachedRow, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete, confirmUpdate } from '../lib/alerts';
@@ -7,11 +8,16 @@ import { PlusCircle, Edit, Trash2, X, Users, Download, FileSpreadsheet } from 'l
 import { differenceInDays, parseISO } from 'date-fns';
 import { exportToPDF, exportToExcel } from '../lib/exportUtils';
 
+const matchesStaffSubkey = (subkey: string, row: any) => {
+  return subkey === 'all' || subkey === `store:${row.storeId}`;
+};
+
 export default function Staff() {
   const { user } = useAuth();
   const [staff, setStaff] = useState<any[]>([]);
   const [stores, setStores] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
@@ -24,27 +30,23 @@ export default function Staff() {
   const [formData, setFormData] = useState(initialFormState);
 
   useEffect(() => {
-    const qStores = user?.role === 'store' 
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-    const unsubStores = onSnapshot(qStores, (snapshot) => {
-      const storesData = snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
+    const storeConstraints = user?.role === 'store' ? [where('name', '==', user.username)] : [];
+    fetchCollection('stores', storeConstraints, user?.role === 'store' ? `name:${user.username}` : 'all').then(storesData => {
       setStores(storesData);
       if (user?.role === 'store' && storesData.length > 0) {
         setFormData(prev => ({ ...prev, storeId: storesData[0].name }));
       }
     });
 
-    const qStaff = user?.role === 'store'
-      ? query(collection(db, 'staff'), where('storeId', '==', user.username))
-      : collection(db, 'staff');
-    const unsubStaff = onSnapshot(qStaff, (snapshot) => {
-      setStaff(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    const staffConstraints = user?.role === 'store' ? [where('storeId', '==', user.username)] : [];
+    let active = true;
+    fetchCollection('staff', staffConstraints, user?.role === 'store' ? `store:${user.username}` : 'all').then(rows => {
+      if (!active) return;
+      setStaff(rows);
       setLoading(false);
     });
-
-    return () => { unsubStores(); unsubStaff(); };
-  }, [user]);
+    return () => { active = false; };
+  }, [user, refreshKey]);
 
   const calculateRem = (dateStr: string) => {
     if (!dateStr) return 'N/A';
@@ -76,11 +78,19 @@ export default function Staff() {
     }
 
     try {
+      let savedRecord: any;
       if (editingId) {
         await updateDoc(doc(db, 'staff', editingId), staffData);
+        const existing = staff.find(item => item.id === editingId);
+        savedRecord = { ...existing, ...staffData, id: editingId };
+        setStaff(current => current.map(item => item.id === editingId ? savedRecord : item));
       } else {
-        await addDoc(collection(db, 'staff'), { ...staffData, createdAt: new Date().toISOString() });
+        const createdAt = new Date().toISOString();
+        const created = await addDoc(collection(db, 'staff'), { ...staffData, createdAt });
+        savedRecord = { id: created.id, ...staffData, createdAt };
+        setStaff(current => [...current, savedRecord]);
       }
+      upsertCachedRow('staff', savedRecord, matchesStaffSubkey);
       setIsModalOpen(false);
       setFormData(initialFormState);
       setEditingId(null);
@@ -110,6 +120,8 @@ export default function Staff() {
     if (await confirmDelete()) {
       try {
         await deleteDoc(doc(db, 'staff', id));
+        setStaff(current => current.filter(member => member.id !== id));
+        removeCachedRow('staff', id);
       } catch (error) {
         console.error("Error deleting staff:", error);
       }
@@ -162,6 +174,7 @@ export default function Staff() {
           <h1 className="text-2xl font-bold text-slate-900 font-display">Staff Management</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+          <button onClick={() => { invalidateCollectionCache('staff'); invalidateCollectionCache('stores'); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary py-1.5 px-3">Refresh</button>
           <div className="relative flex-grow sm:flex-grow-0 sm:min-w-[200px]">
              <input
                 type="text"

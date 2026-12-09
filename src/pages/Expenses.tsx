@@ -1,11 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc, where } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, removeCachedRow, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete, confirmUpdate } from '../lib/alerts';
 import { PlusCircle, Edit, Trash2, X, TrendingUp, Download, FileSpreadsheet, Receipt } from 'lucide-react';
 import { format } from 'date-fns';
 import { exportToPDF, exportToExcel } from '../lib/exportUtils';
+
+const matchesExpenseSubkey = (subkey: string, row: any) => {
+  const parts = subkey.split(':');
+  if (parts.length === 3) {
+    const [scope, start, end] = parts;
+    return (scope === 'all' || scope === row.storeId) && row.date >= start && row.date <= end;
+  }
+  return false;
+};
 
 export default function Expenses() {
   const { user } = useAuth();
@@ -18,6 +28,7 @@ export default function Expenses() {
   const [stores, setStores] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
@@ -36,40 +47,44 @@ export default function Expenses() {
       setLoading(false);
       return;
     }
-    const qStores = user?.role === 'store' 
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-    const unsubStores = onSnapshot(qStores, (snapshot) => {
-      const storesData = snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
+    let active = true;
+    const storeConstraints = user?.role === 'store' ? [where('name', '==', user.username)] : [];
+    fetchCollection('stores', storeConstraints, user?.role === 'store' ? `name:${user.username}` : 'all').then(storesData => {
+      if (!active) return;
       setStores(storesData);
       if (user?.role === 'store' && storesData.length > 0) {
         setFormData(prev => ({ ...prev, storeId: storesData[0].name }));
       }
     });
 
-    const unsubSuppliers = onSnapshot(collection(db, 'suppliers'), (snapshot) => {
-      setSuppliers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    });
+    fetchCollection('suppliers').then(setSuppliers);
 
-    let baseQuery: any = collection(db, 'expenses');
-    if (user?.role === 'store') {
-      baseQuery = query(collection(db, 'expenses'), where('storeId', '==', user.username));
-    }
-
-    const qExpenses = query(
-      baseQuery,
-      where('date', '>=', startDate),
-      where('date', '<=', endDate)
-    );
-    const unsubExpenses = onSnapshot(qExpenses, (snapshot: any) => {
-      const expensesData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
-      expensesData.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      setExpenses(expensesData);
+    const isStoreUser = user?.role === 'store';
+    const expenseConstraints = [
+      ...(isStoreUser ? [where('storeId', '==', user.username)] : []),
+      where('date', '>=', startDate), where('date', '<=', endDate)
+    ];
+    fetchCollection(
+      'expenses',
+      expenseConstraints,
+      `${isStoreUser ? user.username : 'all'}:${startDate}:${endDate}`,
+      false,
+      {
+        limitCount: 2000,
+        ...(isStoreUser ? {
+          fallbackConstraints: [where('storeId', '==', user.username)],
+          clientFilter: (e: any) => e.date >= startDate && e.date <= endDate,
+        } : {}),
+      }
+    ).then(expensesData => {
+      if (!active) return;
+      const sorted = [...expensesData].sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      setExpenses(sorted);
       setLoading(false);
-    });
+    }).catch(err => { console.error('Expense read failed:', err); setLoading(false); });
 
-    return () => { unsubStores(); unsubSuppliers(); unsubExpenses(); };
-  }, [user, startDate, endDate]);
+    return () => { active = false; };
+  }, [user, startDate, endDate, refreshKey]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,11 +104,18 @@ export default function Expenses() {
     }
 
     try {
+      let savedRecord: any;
       if (editingId) {
         await updateDoc(doc(db, 'expenses', editingId), expenseData);
+        const existing = expenses.find(item => item.id === editingId);
+        savedRecord = { ...existing, ...expenseData, id: editingId };
+        setExpenses(current => current.map(item => item.id === editingId ? savedRecord : item));
       } else {
-        await addDoc(collection(db, 'expenses'), expenseData);
+        const created = await addDoc(collection(db, 'expenses'), expenseData);
+        savedRecord = { id: created.id, ...expenseData };
+        setExpenses(current => [savedRecord, ...current]);
       }
+      upsertCachedRow('expenses', savedRecord, matchesExpenseSubkey);
       setIsModalOpen(false);
       setFormData(initialFormState);
       setEditingId(null);
@@ -119,6 +141,8 @@ export default function Expenses() {
     if (await confirmDelete()) {
       try {
         await deleteDoc(doc(db, 'expenses', id));
+        setExpenses(current => current.filter(item => item.id !== id));
+        removeCachedRow('expenses', id);
       } catch (error) {
         console.error("Error deleting expense:", error);
       }
@@ -197,6 +221,7 @@ export default function Expenses() {
           <h1 className="text-2xl font-bold text-slate-900 font-display">Expenses Reports</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <button onClick={() => { invalidateCollectionCache('expenses'); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary py-1.5 px-3">Refresh</button>
           {user?.role === 'admin' && (
             <select 
               className="input-field py-1.5 w-auto"

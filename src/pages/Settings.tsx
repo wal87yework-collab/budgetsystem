@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc } from 'firebase/firestore';
+import { fetchCollection, invalidateCollectionCache, removeCachedRow, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete, confirmUpdate } from '../lib/alerts';
@@ -31,6 +32,7 @@ export default function Settings() {
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [companies, setCompanies] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
   
   // Supplier State
   const [newSupplierName, setNewSupplierName] = useState('');
@@ -55,25 +57,15 @@ export default function Settings() {
   };
 
   useEffect(() => {
-    const unsubSuppliers = onSnapshot(collection(db, 'suppliers'), (snapshot) => {
-      setSuppliers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    let active = true;
+    Promise.all([fetchCollection('suppliers'), fetchCollection('companies')]).then(([supplierRows, companyRows]) => {
+      if (!active) return;
+      setSuppliers(supplierRows);
+      setCompanies(companyRows);
       setLoading(false);
-    }, (err) => {
-      console.warn("Suppliers Firestore query failed (offline):", err);
-      setLoading(false);
-    });
-
-    const unsubCompanies = onSnapshot(collection(db, 'companies'), (snapshot) => {
-      setCompanies(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    }, (err) => {
-      console.warn("Companies Firestore query failed (offline):", err);
-    });
-
-    return () => {
-      unsubSuppliers();
-      unsubCompanies();
-    };
-  }, []);
+    }).catch(err => { console.warn('Settings reference data query failed:', err); setLoading(false); });
+    return () => { active = false; };
+  }, [refreshKey]);
 
   // --- Supplier Handlers ---
   const handleSaveSupplier = async (e: React.FormEvent) => {
@@ -85,18 +77,26 @@ export default function Settings() {
     }
 
     try {
+      let savedSupplier: any;
       if (editingSupplierId) {
         await updateDoc(doc(db, 'suppliers', editingSupplierId), {
           name: newSupplierName,
           phone: newSupplierPhone
         });
+        const existing = suppliers.find(item => item.id === editingSupplierId);
+        savedSupplier = { ...existing, id: editingSupplierId, name: newSupplierName, phone: newSupplierPhone };
+        setSuppliers(current => current.map(item => item.id === editingSupplierId ? savedSupplier : item));
       } else {
-        await addDoc(collection(db, 'suppliers'), {
+        const createdAt = new Date().toISOString();
+        const created = await addDoc(collection(db, 'suppliers'), {
           name: newSupplierName,
           phone: newSupplierPhone,
-          createdAt: new Date().toISOString()
+          createdAt
         });
+        savedSupplier = { id: created.id, name: newSupplierName, phone: newSupplierPhone, createdAt };
+        setSuppliers(current => [...current, savedSupplier]);
       }
+      upsertCachedRow('suppliers', savedSupplier, subkey => subkey === 'all');
       setNewSupplierName('');
       setNewSupplierPhone('');
       setEditingSupplierId(null);
@@ -116,6 +116,8 @@ export default function Settings() {
     if (await confirmDelete('Are you sure you want to delete this supplier?')) {
       try {
         await deleteDoc(doc(db, 'suppliers', id));
+        setSuppliers(current => current.filter(item => item.id !== id));
+        removeCachedRow('suppliers', id);
       } catch (error) {
         console.error("Error deleting supplier:", error);
       }
@@ -141,14 +143,22 @@ export default function Settings() {
     }
 
     try {
+      let savedCompany: any;
       if (editingCompanyId) {
         await updateDoc(doc(db, 'companies', editingCompanyId), companyFormData);
+        const existing = companies.find(item => item.id === editingCompanyId);
+        savedCompany = { ...existing, ...companyFormData, id: editingCompanyId };
+        setCompanies(current => current.map(item => item.id === editingCompanyId ? savedCompany : item));
       } else {
-        await addDoc(collection(db, 'companies'), {
+        const createdAt = new Date().toISOString();
+        const created = await addDoc(collection(db, 'companies'), {
           ...companyFormData,
-          createdAt: new Date().toISOString()
+          createdAt
         });
+        savedCompany = { id: created.id, ...companyFormData, createdAt };
+        setCompanies(current => [...current, savedCompany]);
       }
+      upsertCachedRow('companies', savedCompany, subkey => subkey === 'all');
       setCompanyFormData(initialCompanyForm);
       setEditingCompanyId(null);
     } catch (error) {
@@ -174,6 +184,8 @@ export default function Settings() {
     if (await confirmDelete('Are you sure you want to delete this company?')) {
       try {
         await deleteDoc(doc(db, 'companies', id));
+        setCompanies(current => current.filter(item => item.id !== id));
+        removeCachedRow('companies', id);
       } catch (error) {
         console.error("Error deleting company:", error);
       }
@@ -243,6 +255,7 @@ export default function Settings() {
         <p className="text-sm text-slate-500 mb-5 text-center max-w-xl">
           Manage dynamic delivery apps (add, hide, disable), company details, suppliers, and system configuration.
         </p>
+        <button onClick={() => { ['suppliers', 'companies', 'sales_apps'].forEach(invalidateCollectionCache); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary mb-4">Refresh</button>
 
         {/* Settings Navigation Tabs */}
         <div className="inline-flex flex-wrap items-center justify-center gap-1.5 p-1.5 bg-slate-100 rounded-2xl border border-slate-200/80 shadow-xs">
@@ -303,7 +316,7 @@ export default function Settings() {
       {/* Tab Content: Delivery & Sales Apps */}
       {(activeTab === 'apps' || activeTab === 'all') && (
         <div className="max-w-7xl mx-auto space-y-4">
-          <SalesAppsManager />
+          <SalesAppsManager key={refreshKey} />
         </div>
       )}
 

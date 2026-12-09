@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, query, where, setDoc } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc, where, setDoc, getDocs, limit, query } from 'firebase/firestore';
+import { fetchCollection, fetchDocCached, invalidateCollectionCache, removeCachedRow, setDocCache, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { confirmDelete, confirmUpdate } from '../lib/alerts';
-import { PlusCircle, Edit, Trash2, X, TrendingUp, DollarSign, CreditCard, Smartphone, Download, FileSpreadsheet, Printer, CalendarRange, ShoppingBag, Bike, Zap, Route, Utensils, Store, Coffee, EyeOff, Settings as SettingsIcon } from 'lucide-react';
+import { PlusCircle, Edit, Trash2, X, TrendingUp, DollarSign, CreditCard, Smartphone, Download, FileSpreadsheet, Printer, CalendarRange, ShoppingBag, Bike, Zap, Route, Utensils, Store, Coffee, EyeOff, Settings as SettingsIcon, AlertTriangle } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { exportToPDF, exportToExcel } from '../lib/exportUtils';
@@ -54,6 +55,19 @@ const PrevYearInput = ({
   );
 };
 
+const matchesSalesSubkey = (subkey: string, row: any) => {
+  const parts = subkey.split(':');
+  if (parts.length === 2) {
+    const [scope, year] = parts;
+    return (scope === 'all' || scope === row.storeId) && Boolean(row.date?.startsWith(`${year}-`));
+  }
+  if (parts.length === 3) {
+    const [scope, start, end] = parts;
+    return (scope === 'all' || scope === row.storeId) && row.date >= start && row.date <= end;
+  }
+  return false;
+};
+
 export default function Sales() {
   const { user } = useAuth();
   
@@ -66,6 +80,8 @@ export default function Sales() {
   const [salesApps, setSalesApps] = useState<SalesApp[]>([]);
   const [appValues, setAppValues] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   
@@ -97,22 +113,18 @@ export default function Sales() {
     // Ensure default apps
     ensureDefaultSalesApps();
 
-    // Fetch Sales Apps
-    const unsubApps = onSnapshot(collection(db, 'sales_apps'), (snapshot) => {
-      const list: SalesApp[] = snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
+    let active = true;
+    fetchCollection('sales_apps').then(rows => {
+      if (!active) return;
+      const list: SalesApp[] = rows as SalesApp[];
       list.sort((a, b) => (a.displayOrder || 99) - (b.displayOrder || 99) || a.name.localeCompare(b.name));
       setSalesApps(list);
-    }, (err) => {
-      console.warn("Sales apps snapshot error:", err);
-    });
+    }).catch(err => console.warn('Sales apps query error:', err));
 
     // Fetch Stores
-    const qStores = user?.role === 'store' 
-      ? query(collection(db, 'stores'), where('name', '==', user.username))
-      : collection(db, 'stores');
-      
-    const unsubStores = onSnapshot(qStores, (snapshot) => {
-      const storesData = snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
+    const storeConstraints = user?.role === 'store' ? [where('name', '==', user.username)] : [];
+    fetchCollection('stores', storeConstraints, user?.role === 'store' ? `name:${user.username}` : 'all').then(storesData => {
+      if (!active) return;
       setStores(storesData);
       if (user?.role === 'store' && storesData.length > 0) {
         setFormData(prev => ({ ...prev, storeId: storesData[0].name }));
@@ -122,49 +134,57 @@ export default function Sales() {
     // Fetch Sales
     const yearStart = `${filterYear}-01-01`;
     const yearEnd = `${filterYear}-12-31`;
+    const isStoreUser = user?.role === 'store';
     
-    let baseQuery: any = collection(db, 'sales');
-    if (user?.role === 'store') {
-      baseQuery = query(collection(db, 'sales'), where('storeId', '==', user.username));
-    }
-    
-    const qSales = query(
-      baseQuery,
-      where('date', '>=', yearStart),
-      where('date', '<=', yearEnd)
-    );
+    const salesConstraints = isStoreUser
+      ? [where('storeId', '==', user.username), where('date', '>=', yearStart), where('date', '<=', yearEnd)]
+      : [where('date', '>=', yearStart), where('date', '<=', yearEnd)];
 
-    const unsubSales = onSnapshot(qSales, (snapshot: any) => {
-      const salesData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
-      // Sort by date descending
-      salesData.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      setSales(salesData);
+    setDbError(null);
+    fetchCollection(
+      'sales',
+      salesConstraints,
+      `${isStoreUser ? user.username : 'all'}:${filterYear}`,
+      false,
+      {
+        limitCount: 5000,
+        ...(isStoreUser ? {
+          fallbackConstraints: [where('storeId', '==', user.username)],
+          clientFilter: (s: any) => s.date >= yearStart && s.date <= yearEnd,
+        } : {}),
+      }
+    ).then(salesData => {
+      if (!active) return;
+      // Sort by date descending without mutating cached array
+      const sorted = [...salesData].sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      setSales(sorted);
+      setLoading(false);
+    }).catch(err => {
+      if (!active) return;
+      console.error('Sales query failed:', err);
+      const message = String(err?.message || err);
+      setDbError(message.toLowerCase().includes('quota')
+        ? 'Firestore daily free read quota is exhausted. Cached data may remain available until the quota resets.'
+        : `Sales data error: ${message}`);
       setLoading(false);
     });
 
-    return () => {
-      unsubApps();
-      unsubStores();
-      unsubSales();
-    };
-  }, [user, filterYear]);
+    return () => { active = false; };
+  }, [user, filterYear, refreshKey]);
 
   const [prevYearData, setPrevYearData] = useState<Record<string, number>>({});
 
   useEffect(() => {
+    let active = true;
     const prevYear = parseInt(filterYear) - 1;
     const docId = `${filterStore === 'All' ? 'All' : filterStore}_${prevYear}`;
     
-    const unsub = onSnapshot(doc(db, 'annual_targets', docId), (docSnap) => {
-      if (docSnap.exists()) {
-        setPrevYearData(docSnap.data() as Record<string, number>);
-      } else {
-        setPrevYearData({});
-      }
-    });
-
-    return () => unsub();
-  }, [filterStore, filterYear]);
+    fetchDocCached<Record<string, number>>('annual_targets', docId).then((data) => {
+      if (!active) return;
+      setPrevYearData(data || {});
+    }).catch(err => console.warn('Annual target read failed:', err));
+    return () => { active = false; };
+  }, [filterStore, filterYear, refreshKey]);
 
   // Math Calculations
   const parseNum = (val: any) => parseFloat(val) || 0;
@@ -207,7 +227,13 @@ export default function Sales() {
     // Prevent duplicate entries for the same store and date
     if (!editingId) {
       const storeToCheck = user?.role === 'store' ? user.username : formData.storeId;
-      const isDuplicate = sales.some(s => s.storeId === storeToCheck && s.date === formData.date);
+      let isDuplicate = sales.some(s => s.storeId === storeToCheck && s.date === formData.date);
+      if (!isDuplicate && formData.date && !formData.date.startsWith(`${filterYear}-`)) {
+        const dupSnap = await getDocs(
+          query(collection(db, 'sales'), where('storeId', '==', storeToCheck), where('date', '==', formData.date), limit(1))
+        );
+        isDuplicate = !dupSnap.empty;
+      }
       
       if (isDuplicate) {
         alert(`A sales record for ${storeToCheck} on ${formData.date} already exists. Please edit the existing record instead.`);
@@ -255,11 +281,17 @@ export default function Sales() {
     }
 
     try {
+      let savedRecord: any;
       if (editingId) {
         await updateDoc(doc(db, 'sales', editingId), saleData);
+        savedRecord = { id: editingId, ...saleData };
+        setSales(current => current.map(item => item.id === editingId ? savedRecord : item));
       } else {
-        await addDoc(collection(db, 'sales'), saleData);
+        const created = await addDoc(collection(db, 'sales'), saleData);
+        savedRecord = { id: created.id, ...saleData };
+        setSales(current => [savedRecord, ...current]);
       }
+      upsertCachedRow('sales', savedRecord, matchesSalesSubkey);
       setIsModalOpen(false);
       setFormData(initialFormState);
       setAppValues({});
@@ -308,6 +340,8 @@ export default function Sales() {
     if (await confirmDelete()) {
       try {
         await deleteDoc(doc(db, 'sales', id));
+        setSales(current => current.filter(item => item.id !== id));
+        removeCachedRow('sales', id);
       } catch (error) {
         console.error("Error deleting sale:", error);
       }
@@ -641,6 +675,9 @@ export default function Sales() {
       await setDoc(doc(db, 'annual_targets', docId), {
         [monthStr]: numValue
       }, { merge: true });
+      const nextTarget = { ...prevYearData, [monthStr]: numValue };
+      setPrevYearData(nextTarget);
+      setDocCache('annual_targets', docId, nextTarget);
     } catch (e) {
       console.error(e);
       alert('Failed to update previous year data.');
@@ -651,9 +688,19 @@ export default function Sales() {
 
   return (
     <div className="space-y-6">
+      {dbError && (
+        <div className="bg-amber-50 border-l-4 border-amber-500 p-4 rounded-r-xl shadow-sm flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="font-bold text-amber-800 text-sm">Database Sync Status</h3>
+            <p className="text-xs text-amber-700 mt-1 font-mono break-all">{dbError}</p>
+          </div>
+        </div>
+      )}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <h1 className="text-2xl font-bold text-slate-900 font-display">Sales Management</h1>
         <div className="flex flex-wrap items-center gap-3">
+          <button onClick={() => { ['sales', 'sales_apps', 'stores', 'annual_targets'].forEach(invalidateCollectionCache); setLoading(true); setRefreshKey(value => value + 1); }} className="btn-secondary py-1.5 px-3">Refresh</button>
           {user?.role === 'admin' && (
             <select 
               className="input-field py-1.5 w-auto"

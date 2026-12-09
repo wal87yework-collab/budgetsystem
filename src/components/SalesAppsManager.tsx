@@ -1,13 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { 
   collection, 
-  onSnapshot, 
   doc, 
   setDoc, 
   updateDoc, 
   deleteDoc, 
-  query 
 } from 'firebase/firestore';
+import { fetchCollection, removeCachedRow, upsertCachedRow } from '../lib/firestoreCache';
 import { db } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { 
@@ -109,22 +108,20 @@ export default function SalesAppsManager() {
     // Initial auto-seed default apps if none exist
     ensureDefaultSalesApps();
 
-    const q = query(collection(db, 'sales_apps'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const list: SalesApp[] = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...(docSnap.data() as any)
-      }));
+    let active = true;
+    fetchCollection('sales_apps').then(rows => {
+      if (!active) return;
+      const list: SalesApp[] = rows as SalesApp[];
       // Sort by displayOrder ascending, then name
       list.sort((a, b) => (a.displayOrder || 99) - (b.displayOrder || 99) || a.name.localeCompare(b.name));
       setApps(list);
       setLoading(false);
-    }, (err) => {
+    }).catch((err) => {
       console.warn("Error fetching sales apps:", err);
       setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => { active = false; };
   }, []);
 
   const handleOpenAdd = () => {
@@ -203,6 +200,9 @@ export default function SalesAppsManager() {
       }
 
       await setDoc(docRef, payload, { merge: true });
+      const savedApp: SalesApp = { id: docId, ...payload } as SalesApp;
+      upsertCachedRow('sales_apps', savedApp, subkey => subkey === 'all');
+      setApps(current => [...current.filter(item => item.id !== docId), savedApp]);
       setIsModalOpen(false);
     } catch (err: any) {
       console.error("Error saving sales app:", err);
@@ -220,6 +220,9 @@ export default function SalesAppsManager() {
         status: newStatus,
         updatedAt: new Date().toISOString()
       });
+      const updatedApp: SalesApp = { ...app, status: newStatus, updatedAt: new Date().toISOString() };
+      upsertCachedRow('sales_apps', updatedApp, subkey => subkey === 'all');
+      setApps(current => current.map(item => item.id === app.id ? updatedApp : item));
     } catch (err) {
       console.error("Error updating app status:", err);
       alert("Failed to update status.");
@@ -237,6 +240,8 @@ export default function SalesAppsManager() {
     if (confirmed) {
       try {
         await deleteDoc(doc(db, 'sales_apps', app.id));
+        removeCachedRow('sales_apps', app.id);
+        setApps(current => current.filter(item => item.id !== app.id));
       } catch (err) {
         console.error("Error deleting sales app:", err);
         alert("Failed to delete sales app.");
@@ -251,7 +256,10 @@ export default function SalesAppsManager() {
     }
     setIsPreloading(true);
     try {
-      await ensureDefaultSalesApps();
+      await ensureDefaultSalesApps(true);
+      const rows = await fetchCollection<SalesApp>('sales_apps');
+      rows.sort((a, b) => (a.displayOrder || 99) - (b.displayOrder || 99) || a.name.localeCompare(b.name));
+      setApps(rows);
       alert("Default sales apps (STC, Wasal, ToYou, Jahez, Hunger Station, Keeta) have been checked and refreshed.");
     } catch (err) {
       console.error("Error refreshing default apps:", err);
